@@ -7,12 +7,18 @@ pub struct Proc {
     pub name: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackageProc {
+    pub pid: u32,
+    pub name: String,
+}
+
 #[cfg(windows)]
 pub use win::*;
 
 #[cfg(windows)]
 mod win {
-    use super::Proc;
+    use super::{PackageProc, Proc};
     use std::ffi::c_void;
     use std::path::Path;
     use std::ptr::null_mut;
@@ -406,9 +412,112 @@ mod win {
         }
     }
 
+    /// Runs a WinRT closure on a fresh MTA thread so it never collides with a caller's STA
+    /// apartment (or blocks an STA message pump on `.join()`).
+    fn with_winrt_mta<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        std::thread::spawn(move || {
+            use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+            let init = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+            let out = f();
+            if init.is_ok() {
+                unsafe { RoUninitialize() };
+            }
+            out
+        })
+        .join()
+        .ok()
+    }
+
+    /// True while Windows marks any package in `family` as `Servicing` (e.g. a deferred MSIX
+    /// update waiting on registration).
+    pub fn msix_is_servicing(family: &str) -> bool {
+        let family = family.to_string();
+        with_winrt_mta(move || {
+            use windows::core::HSTRING;
+            use windows::Management::Deployment::PackageManager;
+            let Ok(pm) = PackageManager::new() else { return false };
+            let Ok(pkgs) = pm.FindPackagesByUserSecurityIdPackageFamilyName(&HSTRING::new(), &HSTRING::from(&family)) else {
+                return false;
+            };
+            for pkg in pkgs {
+                if pkg.Status().and_then(|s| s.Servicing()).unwrap_or(false) {
+                    return true;
+                }
+            }
+            false
+        })
+        .unwrap_or(false)
+    }
+
+    /// Processes Windows currently associates with `family`'s Desktop AppX container(s),
+    /// including detached child processes that no longer carry a package identity token.
+    pub fn msix_container_processes(family: &str) -> Vec<PackageProc> {
+        let family = family.to_string();
+        let self_pid = std::process::id();
+        with_winrt_mta(move || {
+            use windows::core::HSTRING;
+            use windows::System::AppDiagnosticInfo;
+            let mut out: Vec<PackageProc> = Vec::new();
+            let Ok(op) = AppDiagnosticInfo::RequestInfoForPackageAsync(&HSTRING::from(&family)) else {
+                return out;
+            };
+            let Ok(infos) = op.join() else { return out };
+            for info in infos {
+                let Ok(groups) = info.GetResourceGroups() else { continue };
+                for group in groups {
+                    let Ok(procs) = group.GetProcessDiagnosticInfos() else { continue };
+                    for proc_info in procs {
+                        let Ok(pid) = proc_info.ProcessId() else { continue };
+                        if pid == 0 || pid == self_pid || out.iter().any(|p| p.pid == pid) {
+                            continue;
+                        }
+                        let name = proc_info
+                            .ExecutableFileName()
+                            .map(|s| s.to_string_lossy())
+                            .unwrap_or_default();
+                        out.push(PackageProc { pid, name });
+                    }
+                }
+            }
+            out
+        })
+        .unwrap_or_default()
+    }
+
+    /// Asks AppModel to terminate every active resource group of `family` as a fallback when
+    /// individual `TerminateProcess` calls still leave the container alive.
+    pub fn terminate_msix_resource_groups(family: &str) {
+        let family = family.to_string();
+        let _ = with_winrt_mta(move || {
+            use windows::core::HSTRING;
+            use windows::System::AppDiagnosticInfo;
+            let Ok(op) = AppDiagnosticInfo::RequestInfoForPackageAsync(&HSTRING::from(&family)) else {
+                return;
+            };
+            let Ok(infos) = op.join() else { return };
+            for info in infos {
+                let Ok(groups) = info.GetResourceGroups() else { continue };
+                for group in groups {
+                    if let Ok(term) = group.StartTerminateAsync() {
+                        let _ = term.join();
+                    }
+                }
+            }
+        });
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        #[ignore = "requires a locally installed Store build"]
+        fn queries_msix_package_status_and_container_processes() {
+            let family = crate::install::resolve().ok().and_then(|i| i.family).unwrap_or_else(|| "Claude_pzs8sxrjxfjjc".into());
+            let servicing = msix_is_servicing(&family);
+            let procs = msix_container_processes(&family);
+            eprintln!("family={family} servicing={servicing} container_procs={procs:?}");
+        }
 
         #[test]
         fn creates_valid_lnk_shortcut_file() {
@@ -429,7 +538,7 @@ pub use unix::*;
 
 #[cfg(not(windows))]
 mod unix {
-    use super::Proc;
+    use super::{PackageProc, Proc};
     use std::path::Path;
     use std::process::Command;
 
@@ -540,6 +649,19 @@ mod unix {
     pub fn set_autostart(_command: Option<&str>) -> Result<(), String> {
         Err("此平台请在系统设置的“登录项”中添加 Claude-Hydra。".into())
     }
+
+    #[allow(dead_code)]
+    pub fn msix_is_servicing(_family: &str) -> bool {
+        false
+    }
+
+    #[allow(dead_code)]
+    pub fn msix_container_processes(_family: &str) -> Vec<PackageProc> {
+        Vec::new()
+    }
+
+    #[allow(dead_code)]
+    pub fn terminate_msix_resource_groups(_family: &str) {}
 
     pub fn write_shortcut(lnk_path: &Path, target_exe: &Path, arguments: &str, _description: &str) -> Result<(), String> {
         use std::os::unix::fs::PermissionsExt;

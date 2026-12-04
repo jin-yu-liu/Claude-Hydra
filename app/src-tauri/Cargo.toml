@@ -43,7 +43,13 @@ sha1 = "0.10"
 [target.'cfg(windows)'.dependencies]
 # Same versions Tauri's WebView2 backend uses; for the account browser's DevTools calls.
 webview2-com = "0.39"
-windows = "0.62"
+windows = { version = "0.62", features = [
+  "ApplicationModel",
+  "Foundation_Collections",
+  "Management_Deployment",
+  "System_Diagnostics",
+  "Win32_System_WinRT",
+] }
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
   "Win32_Security",

@@ -122,6 +122,8 @@ pub fn launch(install: &Install, p: &Profile) -> Result<&'static str, String> {
     }
     if p.is_default && install.is_msix() {
         let aumid = install.aumid.as_deref().ok_or("缺少商店版应用标识。")?;
+        #[cfg(windows)]
+        prepare_msix_default_launch(install)?;
         Command::new("explorer.exe")
             .arg(format!("shell:AppsFolder\\{aumid}"))
             .spawn()
@@ -208,25 +210,35 @@ pub fn launch(install: &Install, p: &Profile) -> Result<&'static str, String> {
         if !extra.is_empty() {
             line.push(extra);
         }
-        let mut cmd = if sandboxed {
-            crate::sandbox::configure(&p.id, &p.path, &crate::sessions::roots(install, p), relay_port).map_err(|e| format!("账号未启动：{e}"))?;
-            crate::sandbox::command(&p.id, &exe, &line.join(" "), &env)?
-        } else {
-            let mut cmd = Command::new(&exe);
-            #[cfg(windows)]
-            cmd.raw_arg(line.join(" "));
-            #[cfg(not(windows))]
-            cmd.args(line);
-            cmd
-        };
         // Claude explains an immediate exit on stderr (e.g. "refusing to start — ..."), so keep it.
         let stderr_path = paths::logs_dir().join(format!("launch-{}.log", safe_file_name(&p.id)));
-        let stderr = std::fs::create_dir_all(paths::logs_dir())
-            .and_then(|_| std::fs::File::create(&stderr_path))
-            .map(Stdio::from)
-            .unwrap_or_else(|_| Stdio::null());
-        cmd.envs(env).stdin(Stdio::null()).stdout(Stdio::null()).stderr(stderr);
-        let mut child = cmd.spawn().map_err(|e| format!("无法启动 Claude（{}）：{e}", exe.display()))?;
+        let args_line = line.join(" ");
+        if sandboxed {
+            crate::sandbox::configure(&p.id, &p.path, &crate::sessions::roots(install, p), relay_port)
+                .map_err(|e| format!("账号未启动：{e}"))?;
+        }
+        let build_cmd = || -> Result<Command, String> {
+            let mut cmd = if sandboxed {
+                crate::sandbox::command(&p.id, &exe, &args_line, &env)?
+            } else {
+                let mut cmd = Command::new(&exe);
+                #[cfg(windows)]
+                cmd.raw_arg(&args_line);
+                #[cfg(not(windows))]
+                cmd.args(&line);
+                cmd
+            };
+            let stderr = std::fs::create_dir_all(paths::logs_dir())
+                .and_then(|_| std::fs::File::create(&stderr_path))
+                .map(Stdio::from)
+                .unwrap_or_else(|_| Stdio::null());
+            cmd.envs(env.iter().map(|(k, v)| (k, v)))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(stderr);
+            Ok(cmd)
+        };
+        let mut child = spawn_claude(install, sandboxed, &exe, build_cmd)?;
         #[cfg(windows)]
         if !p.is_default {
             for _ in 0..20 {
@@ -266,6 +278,218 @@ fn confirm_boxed(install: &Install, p: &Profile) -> Result<(), String> {
         "账号未启动：Claude 没有运行在沙箱 {expected} 中（{}），为避免在沙箱外联网已将其关闭。请确认 Sandboxie-Plus 服务正在运行，或关闭此环境的沙箱隔离。",
         actual.map(|b| format!("实际所在：{b}")).unwrap_or_else(|| "不在任何沙箱中".into())
     ))
+}
+
+/// Windows `ERROR_PACKAGE_UPDATING` (`0x3D00`): Windows refuses to activate a Store package while
+/// an update is in progress or stuck in `Servicing` (`PACKAGE_STATUS_REGISTRATION_REQUIRED_BLOCKING`).
+#[cfg(any(windows, test))]
+const ERROR_PACKAGE_UPDATING: i32 = 15616;
+
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+enum MsixBlocker {
+    /// No processes occupy the Store package's Desktop AppX container.
+    Clear,
+    /// One or more live Claude desktop windows are still running in the container.
+    LiveAccounts(Vec<String>),
+    /// Only detached background/helper processes remain in the container.
+    Stale(Vec<sys::PackageProc>),
+}
+
+#[cfg(any(windows, test))]
+fn classify_msix_blockers(
+    container: &[sys::PackageProc],
+    running_by_pid: &std::collections::HashMap<u32, String>,
+    is_live_desktop_main: impl Fn(&sys::PackageProc) -> bool,
+) -> MsixBlocker {
+    let mut live: Vec<String> = Vec::new();
+    for proc in container {
+        let label = if let Some(name) = running_by_pid.get(&proc.pid) {
+            Some(name.clone())
+        } else if is_live_desktop_main(proc) {
+            Some(format!("进程 {}", proc.pid))
+        } else {
+            None
+        };
+        if let Some(label) = label {
+            if !live.contains(&label) {
+                live.push(label);
+            }
+        }
+    }
+    if !live.is_empty() {
+        MsixBlocker::LiveAccounts(live)
+    } else if !container.is_empty() {
+        MsixBlocker::Stale(container.to_vec())
+    } else {
+        MsixBlocker::Clear
+    }
+}
+
+#[cfg(windows)]
+fn is_live_desktop_main(install: &Install, proc: &sys::PackageProc) -> bool {
+    if !proc.name.eq_ignore_ascii_case("claude.exe") {
+        return false;
+    }
+    // Be conservative when the OS denies querying a claude.exe process: treat it as live
+    // rather than terminating an active desktop window.
+    if let Some(image) = sys::image_path(proc.pid) {
+        if !install.is_desktop_exe(&image) {
+            return false;
+        }
+    }
+    match sys::command_line(proc.pid) {
+        Some(cmd) => !cmd.contains("--type="),
+        None => true,
+    }
+}
+
+/// Inspects a Store package's Desktop AppX container when an MSIX update blocks activation.
+/// Live Claude desktop windows are never killed; detached orphan helpers (such as lingering
+/// shell/tool subprocesses left after Claude exited) are terminated so Windows can finish
+/// registering the staged update.
+#[cfg(windows)]
+fn clear_msix_update_blockers(install: &Install) -> Result<bool, String> {
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    let Some(family) = install.family.as_deref() else {
+        return Ok(false);
+    };
+    let container = sys::msix_container_processes(family);
+    if container.is_empty() {
+        return Ok(false);
+    }
+    let running_by_pid: HashMap<u32, String> = profiles::list(install, true)
+        .into_iter()
+        .filter_map(|p| p.pid.map(|pid| (pid, p.name)))
+        .collect();
+    match classify_msix_blockers(&container, &running_by_pid, |proc| is_live_desktop_main(install, proc)) {
+        MsixBlocker::Clear => Ok(false),
+        MsixBlocker::LiveAccounts(names) => Err(format!(
+            "Claude 商店版正在等待完成更新，但仍有其他 Claude 窗口在运行（{}）。请先关闭所有运行中的非沙箱 Claude 窗口，再重新启动。",
+            names.join("、")
+        )),
+        MsixBlocker::Stale(stale) => {
+            let summary = stale
+                .iter()
+                .map(|p| format!("{}({})", p.name, p.pid))
+                .collect::<Vec<_>>()
+                .join(", ");
+            paths::append_log(
+                "hydra-error.log",
+                &format!("msix update blocked ({family}); terminating {} stale container process(es): {summary}", stale.len()),
+            );
+            for proc in &stale {
+                let _ = sys::terminate(proc.pid);
+            }
+            let exit_deadline = Instant::now() + Duration::from_secs(2);
+            for proc in &stale {
+                let rem = exit_deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let _ = sys::wait_exit(proc.pid, rem.as_millis().min(u32::MAX as u128) as u32);
+            }
+            if !sys::msix_container_processes(family).is_empty() {
+                sys::terminate_msix_resource_groups(family);
+            }
+            let clear_deadline = Instant::now() + Duration::from_secs(3);
+            let mut remaining = sys::msix_container_processes(family);
+            while !remaining.is_empty() && Instant::now() < clear_deadline {
+                std::thread::sleep(Duration::from_millis(200));
+                remaining = sys::msix_container_processes(family);
+            }
+            if !remaining.is_empty() {
+                let left = remaining
+                    .iter()
+                    .map(|p| format!("{}({})", p.name, p.pid))
+                    .collect::<Vec<_>>()
+                    .join("、");
+                return Err(format!(
+                    "Claude 商店版更新被残留后台进程占用，且无法自动结束（{left}）。请手动结束这些进程，或注销重新登录后再试。"
+                ));
+            }
+            // Give AppModel a brief moment to destroy the emptied Desktop AppX container before activation.
+            std::thread::sleep(Duration::from_millis(400));
+            Ok(true)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn prepare_msix_default_launch(install: &Install) -> Result<(), String> {
+    if install.family.as_deref().is_some_and(sys::msix_is_servicing) {
+        let _ = clear_msix_update_blockers(install)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn spawn_with_updating_retry<T>(
+    exe: &std::path::Path,
+    timeout: std::time::Duration,
+    interval: std::time::Duration,
+    mut try_spawn: impl FnMut() -> Result<T, Result<std::io::Error, String>>,
+    mut clear_blockers: impl FnMut() -> Result<bool, String>,
+) -> Result<(T, bool), String> {
+    let first = match try_spawn() {
+        Ok(child) => return Ok((child, false)),
+        Err(Err(msg)) => return Err(msg),
+        Err(Ok(e)) => e,
+    };
+    if first.raw_os_error() != Some(ERROR_PACKAGE_UPDATING) {
+        return Err(format!("无法启动 Claude（{}）：{first}", exe.display()));
+    }
+    let mut cleared = clear_blockers()?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match try_spawn() {
+            Ok(child) => return Ok((child, cleared)),
+            Err(Err(msg)) => return Err(msg),
+            Err(Ok(e)) if e.raw_os_error() == Some(ERROR_PACKAGE_UPDATING) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "无法启动 Claude（{}）：Claude 商店版仍处于更新中（os error {ERROR_PACKAGE_UPDATING}）。请稍等片刻重试；若持续报错，请确认已关闭所有 Claude 相关后台进程，或注销重新登录后再试。",
+                        exe.display()
+                    ));
+                }
+                cleared |= clear_blockers()?;
+                std::thread::sleep(interval);
+            }
+            Err(Ok(e)) => return Err(format!("无法启动 Claude（{}）：{e}", exe.display())),
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn spawn_claude(
+    install: &Install,
+    sandboxed: bool,
+    exe: &std::path::Path,
+    mut build_cmd: impl FnMut() -> Result<Command, String>,
+) -> Result<std::process::Child, String> {
+    #[cfg(windows)]
+    if !sandboxed && install.is_msix() {
+        let (child, cleared) = spawn_with_updating_retry(
+            exe,
+            std::time::Duration::from_secs(15),
+            std::time::Duration::from_millis(500),
+            || match build_cmd() {
+                Ok(mut cmd) => cmd.spawn().map_err(Ok),
+                Err(msg) => Err(Err(msg)),
+            },
+            || clear_msix_update_blockers(install),
+        )?;
+        if cleared {
+            paths::append_log("hydra-error.log", "msix launch succeeded after clearing stale container processes");
+        }
+        return Ok(child);
+    }
+    let _ = (install, sandboxed);
+    build_cmd()?
+        .spawn()
+        .map_err(|e| format!("无法启动 Claude（{}）：{e}", exe.display()))
 }
 
 fn safe_file_name(s: &str) -> String {
@@ -484,4 +708,122 @@ pub fn diagnostics(install_res: Result<Install, String>) -> String {
         lines.push(redact_user(err_log.trim()));
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::path::Path;
+    use std::time::Duration;
+
+    fn proc(pid: u32, name: &str) -> sys::PackageProc {
+        sys::PackageProc { pid, name: name.into() }
+    }
+
+    #[test]
+    fn classify_msix_blockers_distinguishes_live_windows_from_orphans() {
+        let empty = HashMap::new();
+        assert_eq!(classify_msix_blockers(&[], &empty, |_| false), MsixBlocker::Clear);
+
+        let orphans = vec![proc(78780, "tail.exe"), proc(88984, "grep.exe"), proc(9900, "Claude.exe")];
+        assert_eq!(
+            classify_msix_blockers(&orphans, &empty, |_| false),
+            MsixBlocker::Stale(orphans.clone())
+        );
+
+        let mut running = HashMap::new();
+        running.insert(53228, "Account 2".to_string());
+        let mixed = vec![proc(78780, "tail.exe"), proc(53228, "Claude.exe")];
+        assert_eq!(
+            classify_msix_blockers(&mixed, &running, |_| false),
+            MsixBlocker::LiveAccounts(vec!["Account 2".into()])
+        );
+
+        let unknown_main = vec![proc(78780, "tail.exe"), proc(41000, "Claude.exe")];
+        assert_eq!(
+            classify_msix_blockers(&unknown_main, &empty, |p| p.pid == 41000),
+            MsixBlocker::LiveAccounts(vec!["进程 41000".into()])
+        );
+    }
+
+    #[test]
+    fn spawn_with_updating_retry_recovers_after_clearing_stale_blockers() {
+        let exe = Path::new(r"C:\Users\u\AppData\Local\Microsoft\WindowsApps\Claude_x\claude-desktop.exe");
+        let mut attempts = 0;
+        let mut clears = 0;
+        let out = spawn_with_updating_retry(
+            exe,
+            Duration::from_millis(200),
+            Duration::from_millis(10),
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(Ok(std::io::Error::from_raw_os_error(ERROR_PACKAGE_UPDATING)))
+                } else {
+                    Ok("started")
+                }
+            },
+            || {
+                clears += 1;
+                Ok(clears == 1)
+            },
+        );
+        assert_eq!(out.unwrap(), ("started", true));
+        assert_eq!(attempts, 3);
+        assert_eq!(clears, 2);
+    }
+
+    #[test]
+    fn spawn_with_updating_retry_stops_immediately_when_live_window_blocks_update() {
+        let exe = Path::new(r"C:\Users\u\AppData\Local\Microsoft\WindowsApps\Claude_x\claude-desktop.exe");
+        let mut attempts = 0;
+        let err = spawn_with_updating_retry::<()>(
+            exe,
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+            || {
+                attempts += 1;
+                Err(Ok(std::io::Error::from_raw_os_error(ERROR_PACKAGE_UPDATING)))
+            },
+            || Err("Claude 商店版正在等待完成更新，但仍有其他 Claude 窗口在运行（Default）。".into()),
+        )
+        .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert!(err.contains("Default"));
+    }
+
+    #[test]
+    fn spawn_with_updating_retry_does_not_intercept_other_os_errors() {
+        let exe = Path::new(r"C:\Users\u\AppData\Local\Microsoft\WindowsApps\Claude_x\claude-desktop.exe");
+        let mut clears = 0;
+        let err = spawn_with_updating_retry::<()>(
+            exe,
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+            || Err(Ok(std::io::Error::from_raw_os_error(2))),
+            || {
+                clears += 1;
+                Ok(false)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(clears, 0);
+        assert!(err.contains("无法启动 Claude"));
+    }
+
+    #[test]
+    fn spawn_with_updating_retry_reports_clear_error_on_timeout() {
+        let exe = Path::new(r"C:\Users\u\AppData\Local\Microsoft\WindowsApps\Claude_x\claude-desktop.exe");
+        let err = spawn_with_updating_retry::<()>(
+            exe,
+            Duration::from_millis(25),
+            Duration::from_millis(5),
+            || Err(Ok(std::io::Error::from_raw_os_error(ERROR_PACKAGE_UPDATING))),
+            || Ok(false),
+        )
+        .unwrap_err();
+        assert!(err.contains("15616"));
+        assert!(err.contains("注销重新登录"));
+    }
 }
